@@ -1,5 +1,6 @@
 import json
 import heapq
+import math
 from pathlib import Path
 
 
@@ -16,6 +17,7 @@ def load_graph():
         for zone, neighbors in graph.items()
     }
 
+
 def get_successors(graph, zone):
     successors = []
     for neighbor, travel_time in graph[zone].items():
@@ -23,8 +25,11 @@ def get_successors(graph, zone):
     
     return successors
 
+
 def heuristic(zone, goal):
-    return 0
+    return 0; 
+
+    return distance / max_speed
 
 def reconstruct_path(parent, start, goal):
     path = []
@@ -67,6 +72,7 @@ def ASTAR(graph,start,goal):
 
     # if no path exists
     return None, float("inf")
+
 if __name__ == "__main__":
     graph = load_graph()
     start_zone = 78
