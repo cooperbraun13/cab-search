@@ -1,11 +1,10 @@
 [project]
 name = "cab-search"
 version = "0.1.0"
-description = "Add your description here"
+description = "Plan taxi moves and waits using predicted NYC Yellow Taxi demand and fares."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "contextily>=1.7.1",
     "geopandas>=1.2.0",
     "matplotlib>=3.11.2",
     "numpy>=2.5.5",
@@ -18,5 +17,4 @@ dependencies = [
 [dependency-groups]
 dev = [
     "ipykernel>=7.4.0",
-    "pytest>=9.2.0",
 ]

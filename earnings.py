@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from typing import Literal
 
 from regression import predict_zone
+from search import rounded_moves
 
 
 PLANNING_MINUTES = 30
@@ -17,7 +18,7 @@ class PlanStep:
     to_zone: int
     start_minute: int
     end_minute: int
-    expected_earnings: float
+    expected_earnings: float | None = None
 
 
 @dataclass(frozen=True)
@@ -89,10 +90,7 @@ def plan_earnings(
         # each minute after that, even if those zones cannot be reached in time.
         return (rate_bound - wait_rewards[minute][zone]) + remaining_bound[minute + 1]
 
-    moves = {
-        zone: [(neighbor, math.ceil(duration)) for neighbor, duration in neighbors.items()]
-        for zone, neighbors in graph.items()
-    }
+    moves = rounded_moves(graph)
     start = (start_zone, 0)
     frontier = [(heuristic(*start), 0.0, start)]
     best_cost = {start: 0.0}
@@ -114,7 +112,7 @@ def plan_earnings(
             steps.reverse()
             return EarningsPlan(
                 steps=tuple(steps),
-                expected_earnings=math.fsum(step.expected_earnings for step in steps),
+                expected_earnings=math.fsum(step.expected_earnings or 0.0 for step in steps),
                 cost=cost,
                 expanded_states=expanded,
             )

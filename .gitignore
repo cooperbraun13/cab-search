@@ -43,13 +43,7 @@ secrets.json
 
 logs/
 *.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
 .cache/
-.eslintcache
-.stylelintcache
 
 # python
 
@@ -65,3 +59,4 @@ pip-log.txt
 .mypy_cache/
 .ruff_cache/
 *.egg-info/
+.ipynb_checkpoints/

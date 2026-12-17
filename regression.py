@@ -34,6 +34,7 @@ TRAIN_START = pd.Timestamp("2026-08-08 00:00:00")
 VAL_START = pd.Timestamp("2026-09-17 00:00:00")   # 1 full week validation (Sep 17-23)
 TEST_START = pd.Timestamp("2026-09-24 00:00:00")  # 1 full week test (Sep 24-30)
 DATA_END = pd.Timestamp("2026-10-01")
+FEATURE_COLUMNS = ["PULocationID", "hour_of_week", "is_holiday", "prev_week_pickups", "zone_x_tod"]
 
 DAY_NAME_MAP = {
     "monday": 0, "mon": 0,
@@ -110,17 +111,17 @@ def load_and_clean_trips(valid_zones: list[int]) -> pd.DataFrame:
     return cleaned
 
 
-def build_zone_hour_dataset(trips: pd.DataFrame, valid_zones: list[int]) -> pd.DataFrame:
-    """Aggregate trips by (PULocationID, pickup_hour) and engineer model features."""
-    trips["pickup_hour"] = trips["tpep_pickup_datetime"].dt.floor("h")
-
-    agg = (
-        trips.groupby(["PULocationID", "pickup_hour"], as_index=False)
-        .agg(
-            pickup_count=("fare_amount", "size"),
-            avg_fare=("fare_amount", "mean"),
-        )
+def aggregate_zone_hours(trips: pd.DataFrame) -> pd.DataFrame:
+    """Summarize observed pickup counts and average fares by zone and hour."""
+    pickup_hours = trips["tpep_pickup_datetime"].dt.floor("h").rename("pickup_hour")
+    return trips.groupby(["PULocationID", pickup_hours])["fare_amount"].agg(
+        pickup_count="size", avg_fare="mean"
     )
+
+
+def build_zone_hour_dataset(trips: pd.DataFrame, valid_zones: list[int]) -> pd.DataFrame:
+    """Build a zone-hour grid with observed trip totals and model features."""
+    observed_hours = aggregate_zone_hours(trips)
 
     # Build complete zone x hour grid so zero-pickup hours are explicitly included
     all_hours = pd.date_range(DATA_START, DATA_END, freq="h", inclusive="left")
@@ -128,11 +129,7 @@ def build_zone_hour_dataset(trips: pd.DataFrame, valid_zones: list[int]) -> pd.D
         [valid_zones, all_hours],
         names=["PULocationID", "pickup_hour"],
     )
-    df = (
-        agg.set_index(["PULocationID", "pickup_hour"])
-        .reindex(full_index)
-        .reset_index()
-    )
+    df = observed_hours.reindex(full_index).reset_index()
     df["pickup_count"] = df["pickup_count"].fillna(0).astype(int)
 
     # Sort before computing 1-week (168-hour) lag per zone
@@ -194,8 +191,6 @@ def select_and_train_model(
     target_col: str,
 ) -> tuple[str, Pipeline, list[dict], dict[str, float]]:
     """Compare candidate feature/regularization configs on validation RMSE, then evaluate on test."""
-    feature_cols = ["PULocationID", "hour_of_week", "is_holiday", "prev_week_pickups", "zone_x_tod"]
-
     candidates = [
         ("LinearRegression (base)", False, None),
         ("LinearRegression (+ zone x tod)", True, None),
@@ -210,10 +205,10 @@ def select_and_train_model(
 
     for name, use_interactions, alpha in candidates:
         pipe = build_pipeline(use_interactions=use_interactions, alpha=alpha)
-        pipe.fit(train_df[feature_cols], train_df[target_col])
+        pipe.fit(train_df[FEATURE_COLUMNS], train_df[target_col])
 
-        train_metrics = evaluate_predictions(train_df[target_col], pipe.predict(train_df[feature_cols]))
-        val_metrics = evaluate_predictions(val_df[target_col], pipe.predict(val_df[feature_cols]))
+        train_metrics = evaluate_predictions(train_df[target_col], pipe.predict(train_df[FEATURE_COLUMNS]))
+        val_metrics = evaluate_predictions(val_df[target_col], pipe.predict(val_df[FEATURE_COLUMNS]))
 
         val_results.append({
             "model": name,
@@ -232,9 +227,9 @@ def select_and_train_model(
     train_val_df = pd.concat([train_df, val_df], ignore_index=True)
 
     final_model = build_pipeline(use_interactions=best_interactions, alpha=best_alpha)
-    final_model.fit(train_val_df[feature_cols], train_val_df[target_col])
+    final_model.fit(train_val_df[FEATURE_COLUMNS], train_val_df[target_col])
 
-    test_preds = final_model.predict(test_df[feature_cols])
+    test_preds = final_model.predict(test_df[FEATURE_COLUMNS])
     test_metrics = evaluate_predictions(test_df[target_col], test_preds)
 
     return best_name, final_model, val_results, test_metrics
@@ -266,9 +261,8 @@ def export_zone_predictions(
     query_df["time_of_day"] = _hour_to_tod(query_df["hour"])
     query_df["zone_x_tod"] = query_df["PULocationID"].astype(str) + "_" + query_df["time_of_day"]
 
-    feature_cols = ["PULocationID", "hour_of_week", "is_holiday", "prev_week_pickups", "zone_x_tod"]
-    pred_pickups = np.clip(pickup_model.predict(query_df[feature_cols]), 0.0, None)
-    pred_fares = np.clip(fare_model.predict(query_df[feature_cols]), 0.0, None)
+    pred_pickups = np.clip(pickup_model.predict(query_df[FEATURE_COLUMNS]), 0.0, None)
+    pred_fares = np.clip(fare_model.predict(query_df[FEATURE_COLUMNS]), 0.0, None)
 
     predictions: dict[str, dict[str, dict[str, dict[str, float]]]] = {}
     for zone_id, dow, hour, p, f in zip(
@@ -305,23 +299,19 @@ def historical_pickup_counts(zone_hours: pd.DataFrame) -> dict[str, dict[str, di
     return counts
 
 
-# ---------------------------------------------------------------------------
-# Integration API for search.py
-# ---------------------------------------------------------------------------
-
 @lru_cache(maxsize=1)
 def load_predictions(path: Path = PREDICTIONS_PATH) -> dict:
     """Load precomputed zone predictions into memory (cached for O(1) A* lookups)."""
     if not path.exists():
         raise FileNotFoundError(
-            f"Predictions file not found at {path}. Run `uv run python regression.py` first."
+            f"Predictions file not found at {path}. Run `uv run python prepare_data.py` first."
         )
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
 
 def predict_zone(zone_id: int, day_of_week: int | str, hour: int) -> dict[str, float]:
-    """Return predicted pickups, avg_fare, and expected_revenue for a (zone, day, hour)."""
+    """Return predicted hourly pickups and average fare for a zone."""
     dow = _normalize_day(day_of_week)
     if not (0 <= int(hour) <= 23):
         raise ValueError(f"hour must be in 0..23, got {hour}")
@@ -329,30 +319,12 @@ def predict_zone(zone_id: int, day_of_week: int | str, hour: int) -> dict[str, f
     preds = load_predictions()
     entry = preds.get(str(int(zone_id)), {}).get(str(dow), {}).get(str(int(hour)))
     if entry is None:
-        return {"pickups": 0.0, "avg_fare": 0.0, "expected_revenue": 0.0}
+        return {"pickups": 0.0, "avg_fare": 0.0}
 
-    pickups = float(entry["pickups"])
-    avg_fare = float(entry["avg_fare"])
     return {
-        "pickups": pickups,
-        "avg_fare": avg_fare,
-        "expected_revenue": round(pickups * avg_fare, 2),
+        "pickups": float(entry["pickups"]),
+        "avg_fare": float(entry["avg_fare"]),
     }
-
-
-def predict_pickups(zone_id: int, day_of_week: int | str, hour: int) -> float:
-    """Return predicted hourly pickup count for a given zone, day of week, and hour."""
-    return predict_zone(zone_id, day_of_week, hour)["pickups"]
-
-
-def predict_avg_fare(zone_id: int, day_of_week: int | str, hour: int) -> float:
-    """Return predicted average fare ($) for rides originating in a given zone, day, and hour."""
-    return predict_zone(zone_id, day_of_week, hour)["avg_fare"]
-
-
-def predict_expected_revenue(zone_id: int, day_of_week: int | str, hour: int) -> float:
-    """Return predicted hourly revenue (predicted_pickups * predicted_avg_fare)."""
-    return predict_zone(zone_id, day_of_week, hour)["expected_revenue"]
 
 
 def _print_comparison(title: str, results: list[dict], best_name: str, test_metrics: dict[str, float]) -> None:
@@ -415,10 +387,7 @@ def train_and_export() -> None:
         json.dump(metrics, f, indent=2)
         f.write("\n")
 
-    # Quick smoke test of the integration API (e.g., Midtown Manhattan Zone 161, Friday 6 PM)
     load_predictions.cache_clear()
-    sample = predict_zone(zone_id=161, day_of_week=4, hour=18)
-    print(f"\nSample API check -> Zone 161 (Fri 6 PM): {sample}")
 
 
 if __name__ == "__main__":
