@@ -1,0 +1,18 @@
+{
+  "test_start": "2026-09-24",
+  "test_end_exclusive": "2026-10-01",
+  "pickup_demand": {
+    "model": "Ridge (alpha=10.0, + zone x tod)",
+    "test_rows": 44016,
+    "mae": 4.939964909830848,
+    "rmse": 14.10983376141283,
+    "r2": 0.9362611762766767
+  },
+  "average_fare": {
+    "model": "Ridge (alpha=1.0, + zone x tod)",
+    "test_rows": 22856,
+    "mae": 8.345134966883618,
+    "rmse": 13.921381556111115,
+    "r2": 0.3255256652441627
+  }
+}

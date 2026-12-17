@@ -16,6 +16,9 @@ RAW_DATA_DIR = BASE_DIR / "data" / "raw"
 PROCESSED_DATA_DIR = BASE_DIR / "data" / "processed"
 ZONE_GRAPH_PATH = PROCESSED_DATA_DIR / "zone_graph.json"
 PREDICTIONS_PATH = PROCESSED_DATA_DIR / "zone_predictions.json"
+HISTORICAL_PICKUPS_PATH = PROCESSED_DATA_DIR / "historical_pickups.json"
+MODEL_METRICS_PATH = PROCESSED_DATA_DIR / "model_metrics.json"
+NYC_BOROUGHS = {"Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island"}
 
 TRIP_FILES = [
     RAW_DATA_DIR / "yellow_tripdata_2026-08.parquet",
@@ -26,9 +29,11 @@ TRIP_FILES = [
 HOLIDAY_DATES = {pd.Timestamp("2026-09-07").date()}
 
 # Chronological split boundaries (Aug 1-7 provides the 7-day lag for Aug 8-14)
+DATA_START = pd.Timestamp("2026-08-01")
 TRAIN_START = pd.Timestamp("2026-08-08 00:00:00")
 VAL_START = pd.Timestamp("2026-09-17 00:00:00")   # 1 full week validation (Sep 17-23)
 TEST_START = pd.Timestamp("2026-09-24 00:00:00")  # 1 full week test (Sep 24-30)
+DATA_END = pd.Timestamp("2026-10-01")
 
 DAY_NAME_MAP = {
     "monday": 0, "mon": 0,
@@ -63,12 +68,9 @@ def _normalize_day(day_of_week: int | str) -> int:
 
 
 def load_valid_zones() -> list[int]:
-    """Load sorted integer taxi zone IDs from zone_graph.json."""
-    if ZONE_GRAPH_PATH.exists():
-        with open(ZONE_GRAPH_PATH, "r", encoding="utf-8") as f:
-            graph = json.load(f)
-        return sorted(int(z) for z in graph.keys())
-    return list(range(1, 264))
+    """Load the taxi zone IDs in the five NYC boroughs."""
+    zones = pd.read_csv(RAW_DATA_DIR / "taxi_zone_lookup.csv", usecols=["LocationID", "Borough"])
+    return sorted(zones.loc[zones["Borough"].isin(NYC_BOROUGHS), "LocationID"])
 
 
 def load_and_clean_trips(valid_zones: list[int]) -> pd.DataFrame:
@@ -83,17 +85,16 @@ def load_and_clean_trips(valid_zones: list[int]) -> pd.DataFrame:
     frames = [pd.read_parquet(path, columns=cols) for path in TRIP_FILES]
     trips = pd.concat(frames, ignore_index=True)
 
-    # Filter to valid Aug-Sep 2026 pickup timestamps
-    in_window = (
-        (trips["tpep_pickup_datetime"] >= "2026-08-01")
-        & (trips["tpep_pickup_datetime"] < "2026-10-01")
-    )
-    duration_min = (
-        trips["tpep_dropoff_datetime"] - trips["tpep_pickup_datetime"]
-    ).dt.total_seconds() / 60.0
+    pickup_time = trips["tpep_pickup_datetime"]
+    dropoff_time = trips["tpep_dropoff_datetime"]
+    in_window = pickup_time.between(DATA_START, DATA_END, inclusive="left")
+    # A pre-test record must have its fare and dropoff available before the test week.
+    available_at_cutoff = (pickup_time >= TEST_START) | (dropoff_time < TEST_START)
+    duration_min = (dropoff_time - pickup_time).dt.total_seconds() / 60.0
 
     valid_mask = (
         in_window
+        & available_at_cutoff
         & (duration_min >= 1.0)
         & (duration_min <= 180.0)
         & (trips["fare_amount"] > 0.0)
@@ -122,7 +123,7 @@ def build_zone_hour_dataset(trips: pd.DataFrame, valid_zones: list[int]) -> pd.D
     )
 
     # Build complete zone x hour grid so zero-pickup hours are explicitly included
-    all_hours = pd.date_range("2026-08-01 00:00:00", "2026-09-30 23:00:00", freq="h")
+    all_hours = pd.date_range(DATA_START, DATA_END, freq="h", inclusive="left")
     full_index = pd.MultiIndex.from_product(
         [valid_zones, all_hours],
         names=["PULocationID", "pickup_hour"],
@@ -138,9 +139,6 @@ def build_zone_hour_dataset(trips: pd.DataFrame, valid_zones: list[int]) -> pd.D
     df = df.sort_values(["PULocationID", "pickup_hour"]).reset_index(drop=True)
     df["prev_week_pickups"] = df.groupby("PULocationID")["pickup_count"].shift(168)
 
-    # Drop first 7 days (Aug 1-7) that have no prior-week lag
-    df = df[df["pickup_hour"] >= TRAIN_START].copy()
-
     # Temporal & interaction features matching the proposal
     df["day_of_week"] = df["pickup_hour"].dt.day_of_week
     df["hour"] = df["pickup_hour"].dt.hour
@@ -154,7 +152,7 @@ def build_zone_hour_dataset(trips: pd.DataFrame, valid_zones: list[int]) -> pd.D
 
 def chronological_split(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Split zone-hour data chronologically into train, validation, and test sets."""
-    train_df = df[df["pickup_hour"] < VAL_START].copy()
+    train_df = df[df["pickup_hour"].between(TRAIN_START, VAL_START, inclusive="left")].copy()
     val_df = df[(df["pickup_hour"] >= VAL_START) & (df["pickup_hour"] < TEST_START)].copy()
     test_df = df[df["pickup_hour"] >= TEST_START].copy()
     return train_df, val_df, test_df
@@ -245,18 +243,11 @@ def select_and_train_model(
 def export_zone_predictions(
     pickup_model: Pipeline,
     fare_model: Pipeline,
-    train_val_df: pd.DataFrame,
+    historical_counts: dict[str, dict[str, dict[str, float]]],
     valid_zones: list[int],
     output_path: Path = PREDICTIONS_PATH,
 ) -> dict:
     """Precompute and save predictions for every (zone_id, day_of_week, hour) for fast A* lookups."""
-    # Compute typical historical demand per (zone, hour_of_week) using only train+val data
-    baseline_demand = (
-        train_val_df.groupby(["PULocationID", "hour_of_week"])["pickup_count"]
-        .mean()
-        .to_dict()
-    )
-
     rows = []
     for zone_id in valid_zones:
         for dow in range(7):
@@ -268,7 +259,7 @@ def export_zone_predictions(
                     "hour": hour,
                     "hour_of_week": how,
                     "is_holiday": 0,
-                    "prev_week_pickups": float(baseline_demand.get((zone_id, how), 0.0)),
+                    "prev_week_pickups": historical_counts[str(zone_id)][str(dow)][str(hour)],
                 })
 
     query_df = pd.DataFrame(rows)
@@ -299,6 +290,19 @@ def export_zone_predictions(
 
     print(f"Saved precomputed predictions for {len(valid_zones)} zones to {output_path}")
     return predictions
+
+
+def historical_pickup_counts(zone_hours: pd.DataFrame) -> dict[str, dict[str, dict[str, float]]]:
+    """Average pre-test pickups by zone and hour of week, including zero-pickup hours."""
+    mean_pickups = (
+        zone_hours.loc[zone_hours["pickup_hour"] < TEST_START]
+        .groupby(["PULocationID", "day_of_week", "hour"])["pickup_count"]
+        .mean()
+    )
+    counts: dict[str, dict[str, dict[str, float]]] = {}
+    for (zone_id, day, hour), pickups in mean_pickups.items():
+        counts.setdefault(str(zone_id), {}).setdefault(str(day), {})[str(hour)] = float(pickups)
+    return counts
 
 
 # ---------------------------------------------------------------------------
@@ -395,9 +399,21 @@ def train_and_export() -> None:
     )
     _print_comparison("Model 2: Average Fare ($/trip)", fare_val_res, fare_name, fare_test_metrics)
 
-    # Export lookup table using train+val data for baseline prior-week demand
-    train_val_df = pd.concat([train_df, val_df], ignore_index=True)
-    export_zone_predictions(pickup_model, fare_model, train_val_df, valid_zones)
+    # Use the full pre-test history, including the first week reserved for the lag feature.
+    historical_counts = historical_pickup_counts(df)
+    export_zone_predictions(pickup_model, fare_model, historical_counts, valid_zones)
+    with HISTORICAL_PICKUPS_PATH.open("w", encoding="utf-8") as f:
+        json.dump(historical_counts, f)
+
+    metrics = {
+        "test_start": TEST_START.date().isoformat(),
+        "test_end_exclusive": DATA_END.date().isoformat(),
+        "pickup_demand": {"model": pickup_name, "test_rows": len(test_df), **pickup_test},
+        "average_fare": {"model": fare_name, "test_rows": len(fare_test), **fare_test_metrics},
+    }
+    with MODEL_METRICS_PATH.open("w", encoding="utf-8") as f:
+        json.dump(metrics, f, indent=2)
+        f.write("\n")
 
     # Quick smoke test of the integration API (e.g., Midtown Manhattan Zone 161, Friday 6 PM)
     load_predictions.cache_clear()
