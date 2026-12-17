@@ -22,4 +22,4 @@ uv run python evaluate.py
 
 The August and September 2026 NYC TLC Yellow Taxi records, taxi zone lookup, and shapefiles are included in [data/raw](data/raw). Data preparation writes the five-borough graph, historical pickup averages, model predictions, and held-out model metrics to [data/processed](data/processed). The evaluation runs the three planners on 280 scenarios from September 24–30 and prints the summary.
 
-Open [the evaluation notebook](notebooks/03_evaluation.ipynb) to review the saved tables and maps. Run all cells with the project’s Python environment to recompute the evaluation and display the tables and maps inline.
+Open the [linear regression notebook](notebooks/03_linear_regression.ipynb) for held-out model errors and diagnostic plots, or the [planner evaluation notebook](notebooks/04_evaluation.ipynb) for the routing comparison and maps. Run all cells with the project’s Python environment to refresh either notebook.
