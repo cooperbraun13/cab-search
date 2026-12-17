@@ -29,7 +29,6 @@ def get_successors(graph, zone):
 def heuristic(zone, goal):
     return 0; 
 
-    return distance / max_speed
 
 def reconstruct_path(parent, start, goal):
     path = []
